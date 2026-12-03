@@ -1,7 +1,7 @@
-import type { Analysis, LaneRun } from './analysis.js';
+import type { Analysis, LaneRun, ClockView } from './analysis.js';
 import { type Kind, integer, reject, toMillis } from './contracts.js';
 import type { Peak } from './events.js';
-import type { Exchange } from './exchanges.js';
+import type { Exchange, TimingEvidence } from './exchanges.js';
 
 export interface EvidenceView {
   lane: string;
@@ -11,6 +11,9 @@ export interface EvidenceView {
   launch: Peak | null;
   gap: number | null;
   reason: string;
+  touchTiming?: TimingEvidence;
+  launchTiming?: TimingEvidence;
+  gapUncertaintyMillis?: number;
 }
 
 function peakFor(lane: LaneRun, kind: Kind, id: string | null): Peak | null {
@@ -29,15 +32,27 @@ export function evidenceView(analysis: Analysis, laneId?: string): EvidenceView[
   if (!lanes.length) {
     reject('lane','报告中不存在该泳道');
   }
-  return lanes.flatMap(lane => lane.exchanges.map(exchange => ({
-    lane:lane.id,
-    window:exchange.window,
-    state:exchange.outcome,
-    touch:peakFor(lane,'touch',exchange.touch),
-    launch:peakFor(lane,'launch',exchange.launch),
-    gap:exchange.gapMillis,
-    reason:exchange.reason,
-  })));
+  return lanes.flatMap(lane => lane.exchanges.map(exchange => {
+    const view: EvidenceView = {
+      lane: lane.id,
+      window: exchange.window,
+      state: exchange.outcome,
+      touch: peakFor(lane, 'touch', exchange.touch),
+      launch: peakFor(lane, 'launch', exchange.launch),
+      gap: exchange.gapMillis,
+      reason: exchange.reason,
+    };
+    if (exchange.touchTiming) {
+      view.touchTiming = exchange.touchTiming;
+      view.launchTiming = exchange.launchTiming;
+      view.gapUncertaintyMillis = exchange.gapUncertaintyMillis;
+    }
+    return view;
+  }));
+}
+
+export function clockStatus(analysis: Analysis): ClockView[] {
+  return analysis.clocks ?? [];
 }
 
 interface ChannelRow {
@@ -98,9 +113,14 @@ function cell(value: string|number|null): string {
 }
 
 export function timelineCsv(analysis: Analysis, lane?: string): string {
-  const rows=evidenceView(analysis,lane);
-  const header=['lane','window','outcome','touch_frame','launch_frame','gap_millis','touch_evidence','launch_evidence'];
-  return [header.join(','),...rows.map(row => [
+  const rows = evidenceView(analysis, lane);
+  const header = ['lane', 'window', 'outcome', 'touch_frame', 'launch_frame', 'gap_millis', 'touch_evidence', 'launch_evidence'];
+  const raceMode = analysis.timebase === 'race-millis';
+  const fullHeader = raceMode
+    ? [...header, 'touch_box', 'touch_session', 'touch_local', 'launch_box', 'launch_session', 'launch_local', 'gap_uncertainty_millis']
+    : header;
+  return [fullHeader.join(','), ...rows.map(row => {
+    const base = [
       row.lane,
       row.window,
       row.state,
@@ -109,7 +129,20 @@ export function timelineCsv(analysis: Analysis, lane?: string): string {
       row.gap,
       row.touch?.id ?? null,
       row.launch?.id ?? null,
-    ].map(cell).join(','))].join('\n')+'\n';
+    ];
+    if (!raceMode) {
+      return base.map(cell).join(',');
+    }
+    return [...base,
+      row.touchTiming?.device ?? null,
+      row.touchTiming?.session ?? null,
+      row.touchTiming?.localFrame ?? null,
+      row.launchTiming?.device ?? null,
+      row.launchTiming?.session ?? null,
+      row.launchTiming?.localFrame ?? null,
+      row.gapUncertaintyMillis ?? null,
+    ].map(cell).join(',');
+  })].join('\n') + '\n';
 }
 
 export interface Neighborhood {

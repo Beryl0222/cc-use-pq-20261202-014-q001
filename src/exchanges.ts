@@ -1,8 +1,21 @@
 import type { Interval, Profile, Window } from './contracts.js';
 import { toMillis } from './contracts.js';
-import type { Peak } from './events.js';
+import type { Peak, PeakClock } from './events.js';
+import type { AnchorState } from './timing.js';
 
 export type Outcome = 'matched' | 'early' | 'review' | 'missing-touch' | 'missing-launch';
+
+export interface TimingEvidence {
+  device: string;
+  session: string;
+  localFrame: number;
+  raceFrame: number;
+  raceMillis: number;
+  anchor: AnchorState;
+  uncertaintyFrames: number;
+  uncertaintyMillis: number;
+  basis: string;
+}
 
 export interface Exchange {
   window: string;
@@ -12,6 +25,10 @@ export interface Exchange {
   gapMillis: number | null;
   outcome: Outcome;
   reason: string;
+  touchTiming?: TimingEvidence;
+  launchTiming?: TimingEvidence;
+  gapUncertaintyFrames?: number;
+  gapUncertaintyMillis?: number;
 }
 
 interface EvidencePair {
@@ -84,54 +101,77 @@ function bestInWindow(events: Peak[], window: Window): Peak | null {
   return best;
 }
 
-function unmatched(window: Window, touches: Peak[], launches: Peak[]): Exchange {
+function unmatched(window: Window, touches: Peak[], launches: Peak[],
+                   clocks: Map<string, PeakClock> | null): Exchange {
   const touch = bestInWindow(touches, window);
   const launch = bestInWindow(launches, window);
-  if (!touch) {
-    return {
-      window: window.id,
-      touch: null,
-      launch: launch?.id ?? null,
-      gapFrames: null,
-      gapMillis: null,
-      outcome: 'missing-touch',
-      reason: '窗口内未检测到触板候选',
-    };
-  }
-  if (!launch) {
-    return {
-      window: window.id,
-      touch: touch.id,
-      launch: null,
-      gapFrames: null,
-      gapMillis: null,
-      outcome: 'missing-launch',
-      reason: '窗口内未检测到离台候选',
-    };
-  }
-  return {
+  const base: Exchange = {
     window: window.id,
-    touch: touch.id,
-    launch: launch.id,
+    touch: touch?.id ?? null,
+    launch: launch?.id ?? null,
     gapFrames: null,
     gapMillis: null,
     outcome: 'review',
     reason: '窗口内候选无法在规定间隔内形成可信的交接配对',
   };
+  if (!touch && !launch) {
+    base.outcome = 'missing-touch';
+    base.reason = '窗口内未检测到触板候选';
+    base.launch = null;
+  } else if (!touch) {
+    base.outcome = 'missing-touch';
+    base.reason = '窗口内未检测到触板候选';
+  } else if (!launch) {
+    base.outcome = 'missing-launch';
+    base.reason = '窗口内未检测到离台候选';
+  }
+  if (clocks) {
+    attachTiming(base, touch ?? null, launch ?? null, clocks);
+  }
+  return base;
 }
 
-function matched(window: Window, touch: Peak, launch: Peak, profile: Profile): Exchange {
+function evidenceFor(peak: Peak, clocks: Map<string, PeakClock>): TimingEvidence {
+  const clock = clocks.get(peak.id);
+  if (!clock || clock.placement === null) {
+    throw new Error('事件 ' + peak.id + ' 缺少比赛时钟定位');
+  }
+  const placement = clock.placement;
+  return {
+    device: clock.device,
+    session: clock.session,
+    localFrame: clock.localFrame,
+    raceFrame: placement.raceFrame,
+    raceMillis: placement.raceMillis,
+    anchor: placement.state,
+    uncertaintyFrames: placement.uncertaintyFrames,
+    uncertaintyMillis: placement.uncertaintyMillis,
+    basis: clock.basis,
+  };
+}
+
+function attachTiming(exchange: Exchange, touch: Peak | null, launch: Peak | null,
+                      clocks: Map<string, PeakClock>): void {
+  if (touch) {
+    exchange.touchTiming = evidenceFor(touch, clocks);
+  }
+  if (launch) {
+    exchange.launchTiming = evidenceFor(launch, clocks);
+  }
+  if (exchange.touchTiming && exchange.launchTiming) {
+    exchange.gapUncertaintyFrames = exchange.touchTiming.uncertaintyFrames
+      + exchange.launchTiming.uncertaintyFrames;
+    exchange.gapUncertaintyMillis = exchange.touchTiming.uncertaintyMillis
+      + exchange.launchTiming.uncertaintyMillis;
+  }
+}
+
+function matched(window: Window, touch: Peak, launch: Peak, profile: Profile,
+                 clocks: Map<string, PeakClock> | null): Exchange {
   const gapFrames = launch.center - touch.center;
   let outcome: Outcome = 'matched';
   let reason = '触板与离台形成可比较的交接证据';
-  if (touch.boundary !== 'threshold' || launch.boundary !== 'threshold') {
-    outcome = 'review';
-    reason = '至少一个事件在采样中断或边界被截断';
-  } else if (gapFrames < -profile.timing.earlyTolerance) {
-    outcome = 'early';
-    reason = '估计离台时间早于触板，且超过分析容差';
-  }
-  return {
+  const exchange: Exchange = {
     window: window.id,
     touch: touch.id,
     launch: launch.id,
@@ -140,16 +180,57 @@ function matched(window: Window, touch: Peak, launch: Peak, profile: Profile): E
     outcome,
     reason,
   };
+  if (touch.boundary !== 'threshold' || launch.boundary !== 'threshold') {
+    outcome = 'review';
+    reason = '至少一个事件在采样中断或重启边界被截断';
+  } else if (!clocks) {
+    if (gapFrames < -profile.timing.earlyTolerance) {
+      outcome = 'early';
+      reason = '估计离台时间早于触板，且超过分析容差';
+    }
+  } else {
+    attachTiming(exchange, touch, launch, clocks);
+    const touchAnchor = exchange.touchTiming!.anchor;
+    const launchAnchor = exchange.launchTiming!.anchor;
+    const tolerance = profile.timing.earlyTolerance;
+    const uncertainty = exchange.gapUncertaintyFrames!;
+    // The true gap lies within [gap - u, gap + u]. A reading is "early" only
+    // when it is more negative than -tolerance.
+    const earliestGap = gapFrames - uncertainty;
+    const latestGap = gapFrames + uncertainty;
+    if (touchAnchor !== 'anchored' || launchAnchor !== 'anchored') {
+      outcome = 'review';
+      const states = new Set([touchAnchor, launchAnchor]);
+      if (states.has('unanchored')) {
+        reason = '存在没有同步锚点的开机段，无法换算比赛时刻，波形证据保留待人工核对';
+      } else if (states.has('contradictory')) {
+        reason = '同步锚点彼此矛盾，不能据此给出确定顺序，波形证据保留待人工核对';
+      } else {
+        reason = '只有单侧同步锚点，跨采集盒时差待核，两条波形证据均保留';
+      }
+    } else if (earliestGap < -tolerance && latestGap < -tolerance) {
+      // The whole band is beyond the line: deterministically early.
+      outcome = 'early';
+      reason = '计及同步误差后离台仍早于触板，且超过提前容差';
+    } else if (earliestGap < -tolerance) {
+      // Part of the band is early and part is inside tolerance.
+      outcome = 'review';
+      reason = '时差带跨过提前容差线，两条证据已列出，需人工核对同步脉冲';
+    }
+  }
+  exchange.outcome = outcome;
+  exchange.reason = reason;
+  return exchange;
 }
 
-export function assignExchanges(windows: Window[], touches: Peak[], launches: Peak[], profile: Profile): Exchange[] {
+export function assignExchanges(windows: Window[], touches: Peak[], launches: Peak[], profile: Profile,
+                                clocks?: Map<string, PeakClock>): Exchange[] {
   const groups = windows.map(window => windowPeers(touches, launches, window, profile.timing));
   const selected = groups.map(choose);
   return windows.map((window, index) => {
     const pair = selected[index];
     return pair
-      ? matched(window, touches[pair.touchIndex], launches[pair.launchIndex], profile)
-      : unmatched(window, touches, launches);
+      ? matched(window, touches[pair.touchIndex], launches[pair.launchIndex], profile, clocks ?? null)
+      : unmatched(window, touches, launches, clocks ?? null);
   });
 }
-

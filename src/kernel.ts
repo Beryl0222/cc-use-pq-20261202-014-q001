@@ -90,6 +90,17 @@ export function correlate(input: InputSlice, frame: number, channel: TemplateCha
                           minimumCoverage: number): ChannelResponse {
   const radius = channel.taps.length >> 1;
   const left = frame - radius - input.origin;
+  const windowStart = frame - radius;
+  const windowEnd = frame + radius;
+  const crossesBreak = (input.breaks ?? []).some(boundary => windowStart < boundary && boundary <= windowEnd);
+  if (crossesBreak) {
+    return {
+      state: SampleState.Missing,
+      score: 0,
+      coverage: 0,
+      energy: 0,
+    };
+  }
   const summary = moments();
   let sampleBase = 0;
   let templateBase = 0;

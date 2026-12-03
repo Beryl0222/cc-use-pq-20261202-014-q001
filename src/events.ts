@@ -15,6 +15,14 @@ export interface Peak {
   boundary: Boundary;
 }
 
+export interface PeakClock {
+  device: string;
+  session: string;
+  localFrame: number;
+  placement: import('./timing.js').Placement | null;
+  basis: string;
+}
+
 export interface DetectorMetrics {
   accepted: number;
   tooShort: number;

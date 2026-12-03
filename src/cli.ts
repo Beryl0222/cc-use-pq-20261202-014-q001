@@ -6,14 +6,18 @@ import { analyze, examine, type Options } from './analysis.js';
 import { InputError, type Kind, parseCapture, parseProfile, reject } from './contracts.js';
 import { Journal } from './journal.js';
 import { changedExchanges, checkReferences, readReferences } from './reference.js';
-import { acquisitionHealth, evidenceView, nearby, timelineCsv } from './report.js';
+import { acquisitionHealth, clockStatus, evidenceView, nearby, timelineCsv } from './report.js';
 import { readCalibrationPack, perLaneErrors, sweep } from './calibration.js';
 import { operatorDistribution } from './distribution.js';
 import { syntheticMeet, synthProfile } from './synthetic.js';
+import {
+  blockBox, boot2, buildRelay, initialPulses, relayLane, resolvedPulses,
+  syncProfile,
+} from './syncsynthetic.js';
 
 const commands={
   analyze:'--profile FILE --capture FILE [--block SIZE --budget BYTES]',
-  inspect:'--profile FILE --capture FILE --lane ID --kind touch|launch --frame N',
+  inspect:'--profile FILE --capture FILE --lane ID --kind touch|launch (--frame N | --millis N | --device ID --session ID --local N)',
   distribution:'--profile FILE --capture FILE --lane ID --kind touch|launch --start N --end N [--bins N]',
   assess:'--profile FILE --capture FILE --references FILE [--tolerance N]',
   calibrate:'--pack FILE [--tolerance N]',
@@ -21,6 +25,7 @@ const commands={
   list:'--journal FILE [--meet ID]',
   show:'--journal FILE --run ID [--lane ID]',
   health:'--journal FILE --run ID',
+  clocks:'--journal FILE --run ID',
   export:'--journal FILE --run ID [--lane ID]',
   neighbors:'--journal FILE --run ID --lane ID --window ID [--radius N]',
   compare:'--journal FILE --left ID --right ID',
@@ -116,6 +121,32 @@ function kind(value:string):Kind {
   return value;
 }
 
+function syncDemo() {
+  const profile = syncProfile();
+  const frequency = profile.frequency;
+  const initial = analyze(buildRelay(initialPulses(frequency)).capture, profile, { blockSize: 17 });
+  const resolved = analyze(buildRelay(resolvedPulses(frequency)).capture, profile);
+  const [firstBefore, secondBefore] = initial.lanes[0].exchanges;
+  const [firstAfter, secondAfter] = resolved.lanes[0].exchanges;
+  assert.equal(secondBefore.outcome, 'review');
+  assert.equal(secondAfter.outcome, 'matched');
+  assert.equal(firstBefore.outcome, firstAfter.outcome);
+  assert.deepEqual(firstBefore.touchTiming, firstAfter.touchTiming);
+  const detail = examine(buildRelay(resolvedPulses(frequency)).capture,
+    profile, relayLane, 'launch', { device: blockBox, session: boot2, localFrame: 8 });
+  assert.equal(detail.timing!.anchor, 'anchored');
+  const csv = timelineCsv(resolved, relayLane);
+  assert.ok(csv.includes(blockBox));
+  return {
+    timebase: resolved.timebase,
+    clocks: clockStatus(resolved),
+    initialOutcome: secondBefore.outcome,
+    resolvedOutcome: secondAfter.outcome,
+    secondExchange: secondAfter,
+    localLookup: detail.timing,
+  };
+}
+
 function demo() {
   const profile=synthProfile();
   const {capture,references}=syntheticMeet(profile);
@@ -146,13 +177,14 @@ function demo() {
     const calibrated=sweep(capture,[profile,lessStrict],references,0,{blockSize:19});
     assert.equal(calibrated.selectedProfile,'relay-tolerate-one-gap');
     return {
-      meet:compact.meet,
-      stableAcrossTiles:compact.analysisHash===whole.analysisHash,
-      operatorEvidence:evidenceView(reopened),
-      acquisition:acquisitionHealth(reopened),
-      referenceErrors:perLaneErrors(quality),
-      preferredProfile:calibrated.selectedProfile,
-      archiveRecovered:new Journal(path).list().length===1,
+      meet: compact.meet,
+      stableAcrossTiles: compact.analysisHash === whole.analysisHash,
+      operatorEvidence: evidenceView(reopened),
+      acquisition: acquisitionHealth(reopened),
+      referenceErrors: perLaneErrors(quality),
+      preferredProfile: calibrated.selectedProfile,
+      archiveRecovered: new Journal(path).list().length === 1,
+      twoBoxRelay: syncDemo(),
     };
   } finally {
     rmSync(directory,{recursive:true,force:true});
@@ -180,9 +212,23 @@ export function run(raw:string[]):unknown {
       const {profile,capture}=inputs(args);
       const lane=args.take('--lane');
       const operator=kind(args.take('--kind'));
-      const frame=args.number('--frame');
+      const frame=args.optionalInt('--frame');
+      const raceMillis=args.optionalInt('--millis');
+      const device=args.take('--device','');
+      const session=args.take('--session','');
+      const local=args.optionalInt('--local');
       args.done();
-      return examine(capture,profile,lane,operator,frame);
+      if (frame!==undefined) {
+        return examine(capture,profile,lane,operator,frame);
+      }
+      if (raceMillis!==undefined) {
+        return examine(capture,profile,lane,operator,
+          {raceMillis, device: device || undefined, session: session || undefined});
+      }
+      if (device && session && local!==undefined) {
+        return examine(capture,profile,lane,operator,{device,session,localFrame:local});
+      }
+      reject('--frame','请提供帧号、比赛时刻或本地帧定位');
     }
     case 'distribution': {
       const {profile,capture}=inputs(args);
@@ -229,10 +275,11 @@ export function run(raw:string[]):unknown {
     }
     case 'show':
     case 'health':
+    case 'clocks':
     case 'export': {
       const journal=new Journal(args.take('--journal'));
       const name=args.take('--run');
-      const lane=args.command==='health' ? '' : args.take('--lane','');
+      const lane=args.command==='health' || args.command==='clocks' ? '' : args.take('--lane','');
       args.done();
       const report=journal.get(name);
       if (args.command==='export') {
@@ -240,6 +287,9 @@ export function run(raw:string[]):unknown {
       }
       if (args.command==='health') {
         return acquisitionHealth(report);
+      }
+      if (args.command==='clocks') {
+        return clockStatus(report);
       }
       return evidenceView(report,lane);
     }
